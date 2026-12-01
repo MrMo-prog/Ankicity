@@ -1,5 +1,6 @@
 # Game Mechanics and Reward Engine for Anki-City
 import random
+from fractions import Fraction
 
 # Building Cost Definitions
 BUILDING_COSTS = {
@@ -52,19 +53,59 @@ BUILDING_COSTS = {
     "CRAFTING_HUT_lvl5": {"straw": 20, "wood": 13, "stone": 9, "gold": 3}
 }
 
-def get_building_upgrade_cost(building_id: str, next_tier: int, haggler_discount: dict = None) -> dict:
-    cost_key = f"{building_id}_lvl{next_tier}"
-    cost = BUILDING_COSTS.get(cost_key, {})
-    if haggler_discount and haggler_discount.get("building_id") == building_id:
-        pct = haggler_discount.get("discount_percent", 0)
-        discounted = {}
-        for res, amt in cost.items():
-            if amt > 0:
-                discounted[res] = max(1, round(amt * (1 - pct / 100)))
-            else:
-                discounted[res] = 0
-        return discounted
+DIFFICULTY_MULTIPLIERS = {
+    "easy": (Fraction(3, 5), Fraction(1, 2), Fraction(2, 5), Fraction(1, 4)),
+    "normal": (Fraction(1),) * 4,
+    "hard": (Fraction(3, 2), Fraction(2), Fraction(5, 2), Fraction(5, 2)),
+}
+
+
+def scale_building_cost(cost, target_level, difficulty="normal"):
+    """Largest-remainder apportionment, with half-up rounding of the total."""
+    multiplier = DIFFICULTY_MULTIPLIERS.get(difficulty, DIFFICULTY_MULTIPLIERS["normal"])[min(4, max(1, target_level)) - 1]
+    exact = {res: max(0, amount) * multiplier for res, amount in cost.items()}
+    result = {res: value.numerator // value.denominator for res, value in exact.items()}
+    total = sum(exact.values(), Fraction(0))
+    rounded_total = (total + Fraction(1, 2)).numerator // (total + Fraction(1, 2)).denominator
+    # Resource name provides a stable tie break independent of dict insertion order.
+    order = sorted(exact, key=lambda res: (-(exact[res] - result[res]), res))
+    for res in order[:rounded_total - sum(result.values())]:
+        result[res] += 1
+    return result
+
+
+def max_building_level(building_id):
+    levels = [int(key.rsplit("lvl", 1)[1]) for key in BUILDING_COSTS if key.startswith(building_id + "_lvl")]
+    return max(levels, default=0)
+
+
+def discount_matches(discount, building_id, building_index, target_level):
+    if not discount or target_level > max_building_level(building_id):
+        return False
+    if discount.get("target_level", target_level) != target_level:
+        return False
+    if discount.get("building_index") is not None:
+        return discount["building_index"] == building_index and discount.get("building_id") == building_id
+    return discount.get("building_id") == building_id
+
+
+def get_building_upgrade_cost(building_id: str, next_tier: int, haggler_discount: dict = None, building_index: int = None, difficulty="normal") -> dict:
+    cost = scale_building_cost(BUILDING_COSTS.get(f"{building_id}_lvl{next_tier}", {}), next_tier, difficulty)
+    if discount_matches(haggler_discount, building_id, building_index, next_tier):
+        pct = max(0, min(100, haggler_discount.get("discount_percent", 0)))
+        # Preserve the existing Haggler rounding and minimum one-resource discount.
+        return {res: max(0, amount - max(1, round(amount * pct / 100))) if amount > 0 else 0
+                for res, amount in cost.items()}
     return cost
+
+
+def building_quotes(config):
+    difficulty = config.get("difficulty", "normal")
+    return [{"base": get_building_upgrade_cost(cell["id"], cell["tier"] + 1, difficulty=difficulty),
+             "final": get_building_upgrade_cost(cell["id"], cell["tier"] + 1,
+                 config.get("haggler_discount"), index, difficulty)}
+            for index, cell in enumerate(config.get("street_lineup", []))]
+
 
 # Trade conversions: 3 of current tier to 1 of next tier
 TRADE_RULES = {
@@ -73,7 +114,7 @@ TRADE_RULES = {
     ("stone", "gold"): 3
 }
 
-def roll_resource(street_lineup: list = None) -> str:
+def roll_resource(street_lineup: list = None, rng=None) -> str:
     """Rolls a new resource based on weighted probabilities."""
     has_gold_mine_lvl4 = False
     if street_lineup:
@@ -82,7 +123,7 @@ def roll_resource(street_lineup: list = None) -> str:
                 has_gold_mine_lvl4 = True
                 break
                 
-    r = random.randint(1, 100)
+    r = (rng or random).randint(1, 100)
     if has_gold_mine_lvl4:
         # Lvl 4 Gold Mine: Gold: 10% (91-100), Stone: 14% (77-90), Wood: 33% (44-76), Straw: 43% (1-43)
         if r <= 43:
@@ -149,7 +190,7 @@ def deduct_resources(resources: dict, cost: dict) -> dict:
 
 from typing import Optional, Tuple
 
-def apply_artisan_effect(config: dict, artisan_id: str, level: int, threshold: int) -> dict:
+def apply_artisan_effect(config: dict, artisan_id: str, level: int, threshold: int, rng=None) -> dict:
     """
     Applies the effect of a specific daily artisan when crossing a review threshold.
     """
@@ -163,7 +204,7 @@ def apply_artisan_effect(config: dict, artisan_id: str, level: int, threshold: i
             # Collect all indices of houses and resource buildings
             valid_indices = [i for i, cell in enumerate(street_lineup) if cell.get("id") in ({"HOUSE"} | resource_buildings)]
             if valid_indices:
-                chosen_idx = random.choice(valid_indices)
+                chosen_idx = (rng or random).choice(valid_indices)
                 cell = street_lineup[chosen_idx]
                 b_id = cell.get("id")
                 
@@ -194,28 +235,46 @@ def apply_artisan_effect(config: dict, artisan_id: str, level: int, threshold: i
             drops = []
             resources = config.get("resources", {"straw": 0, "wood": 0, "stone": 0, "gold": 0})
             for _ in range(num_drops):
-                res = roll_resource(street_lineup)
+                res = roll_resource(street_lineup, rng=rng)
                 resources[res] = resources.get(res, 0) + 1
                 drops.append(res)
             config["resources"] = resources
-            emoji_map = {"straw": "🌾", "wood": "🪵", "stone": "🪨", "gold": "🪙"}
+            emoji_map = {"straw": "🌾", "wood": "🪵", "stone": "🪨", "gold": '<span style="display:inline-block; filter: sepia(1) saturate(5) hue-rotate(10deg) brightness(1.1);">🪙</span>'}
             drop_strs = [f"{emoji_map.get(d, '📦')} {d.capitalize()}" for d in drops]
             config["pending_artisan_notifications"].append(
-                f"🪙 Merchant found drops at {threshold} reviews: {', '.join(drop_strs)}!"
+                f'<span style="display:inline-block; filter: sepia(1) saturate(5) hue-rotate(10deg) brightness(1.1);">🪙</span> Merchant found drops at {threshold} reviews: {", ".join(drop_strs)}!'
             )
     elif artisan_id == "haggler":
         if threshold == 100:
-            buildings = ["HOUSE", "SAWMILL", "TAVERN", "TOWNHALL", "STRAW_MILL", "QUARRY", "GOLD_MINE", "CRAFTING_HUT"]
-            chosen_b = random.choice(buildings)
-            discount = 10 if level == 1 else 15
-            config["haggler_discount"] = {
-                "building_id": chosen_b,
-                "discount_percent": discount
-            }
-            b_name = chosen_b.replace("_", " ").capitalize()
-            config["pending_artisan_notifications"].append(
-                f"🏷️ Haggler secured {discount}% discount on all {b_name} upgrades!"
-            )
+            valid_upgrades = []
+            for idx, cell in enumerate(street_lineup):
+                b_id = cell.get("id")
+                tier = cell.get("tier", 1)
+                max_tier = 5 if b_id == "CRAFTING_HUT" else 4
+                if tier < max_tier:
+                    # Check population gate / restrictions
+                    allowed, _ = can_upgrade_building(street_lineup, idx, tier + 1)
+                    if allowed:
+                        valid_upgrades.append((idx, b_id))
+            
+            if valid_upgrades:
+                chosen_idx, chosen_id = (rng or random).choice(valid_upgrades)
+                discount = 10 if level == 1 else 15
+                config["haggler_discount"] = {
+                    "building_id": chosen_id,
+                    "building_index": chosen_idx,
+                    "target_level": street_lineup[chosen_idx]["tier"] + 1,
+                    "discount_percent": discount
+                }
+                b_name = chosen_id.replace("_", " ").capitalize()
+                config["pending_artisan_notifications"].append(
+                    f"🏷️ Haggler secured {discount}% discount on upgrading the {b_name} at position {chosen_idx + 1}!"
+                )
+            else:
+                config["haggler_discount"] = None
+                config["pending_artisan_notifications"].append(
+                    "🏷️ Haggler completed the shift. No eligible building upgrades remain."
+                )
     elif artisan_id == "alchemist":
         if threshold == 100:
             resources = config.get("resources", {"straw": 0, "wood": 0, "stone": 0, "gold": 0})
@@ -229,7 +288,7 @@ def apply_artisan_effect(config: dict, artisan_id: str, level: int, threshold: i
                 else:
                     resources["gold"] = resources.get("gold", 0) + 1
                     config["pending_artisan_notifications"].append(
-                        "🧪 Alchemist transmuted: 🌾 1x Straw ➔ 🪙 1x Gold!"
+                        '🧪 Alchemist transmuted: 🌾 1x Straw ➔ <span style="display:inline-block; filter: sepia(1) saturate(5) hue-rotate(10deg) brightness(1.1);">🪙</span> 1x Gold!'
                     )
                 config["resources"] = resources
             else:
@@ -238,7 +297,7 @@ def apply_artisan_effect(config: dict, artisan_id: str, level: int, threshold: i
                 )
     return config
 
-def process_card_answer(config: dict) -> Tuple[dict, Optional[str], bool]:
+def process_card_answer(config: dict, rng=None) -> Tuple[dict, Optional[str], bool]:
     """
     Decrements review counter, rolls resources, and calculates passive multipliers.
     Returns (updated_config, awarded_resource_or_none, was_doubled_bool).
@@ -260,7 +319,7 @@ def process_card_answer(config: dict) -> Tuple[dict, Optional[str], bool]:
         level = levels.get(active_artisan, 1)
         
         if clicked in [100, 200]:
-            config = apply_artisan_effect(config, active_artisan, level, clicked)
+            config = apply_artisan_effect(config, active_artisan, level, clicked, rng=rng)
                     
         if reviews_remaining <= 0:
             config["active_artisan"] = None
@@ -301,7 +360,7 @@ def process_card_answer(config: dict) -> Tuple[dict, Optional[str], bool]:
         
         # Check double drop logic
         chance = get_double_chance(street_lineup, awarded)
-        if chance > 0 and random.random() < chance:
+        if chance > 0 and (rng or random).random() < chance:
             quantity = 2
             doubled = True
             
@@ -311,7 +370,7 @@ def process_card_answer(config: dict) -> Tuple[dict, Optional[str], bool]:
         config["resources"] = resources
         
         # Roll a NEW 'next_resource'
-        config["next_resource"] = roll_resource(street_lineup)
+        config["next_resource"] = roll_resource(street_lineup, rng=rng)
             
     config["current_counter"] = current
     return config, awarded, doubled
@@ -377,7 +436,9 @@ def can_upgrade_building(street_lineup: list, index: int, next_tier: int) -> tup
         
     cell = street_lineup[index]
     b_id = cell.get("id")
-    
+    if next_tier != cell.get("tier", 1) + 1 or next_tier > max_building_level(b_id):
+        return False, "Building is already at maximum level or target level is invalid."
+
     # We only gate the 4 resource production buildings: SAWMILL, STRAW_MILL, QUARRY, GOLD_MINE
     resource_buildings = {"SAWMILL", "STRAW_MILL", "QUARRY", "GOLD_MINE"}
     if b_id not in resource_buildings:
@@ -440,7 +501,7 @@ def get_population(street_lineup: list) -> int:
     return pop
 
 
-def check_milestones(config: dict) -> dict:
+def check_milestones(config: dict, rng=None) -> dict:
     """Checks for new population milestones and awards 5 random resources if met."""
     street_lineup = config.get("street_lineup", [])
     pop = get_population(street_lineup)
@@ -456,7 +517,7 @@ def check_milestones(config: dict) -> dict:
             num_rewards = 5 + (current_threshold - 100) // 100
             rewards_list = []
             for _ in range(num_rewards):
-                rewards_list.append(roll_resource(street_lineup))
+                rewards_list.append(roll_resource(street_lineup, rng=rng))
             
             # Count the rolled rewards
             counts = {"straw": 0, "wood": 0, "stone": 0, "gold": 0}

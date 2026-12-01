@@ -814,4 +814,107 @@ body.nightMode .artisan-card-name {
     font-size: 11px;
 }
 
+.streak-display-btn {
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    padding: 3px 8px;
+    border-radius: 12px;
+    transition: all 0.2s ease;
+    user-select: none;
+}
+body:not(.nightMode) .streak-display-btn {
+    background: rgba(0, 0, 0, 0.04);
+    border-color: rgba(0, 0, 0, 0.06);
+}
+.streak-display-btn:hover {
+    background: rgba(255, 255, 255, 0.15);
+    transform: scale(1.02);
+}
+body:not(.nightMode) .streak-display-btn:hover {
+    background: rgba(0, 0, 0, 0.08);
+}
+.streak-flame {
+    display: inline-block;
+    transition: filter 0.3s ease;
+    margin-right: 4px;
+}
+.streak-flame.dimmed {
+    filter: grayscale(100%) opacity(40%);
+}
+.streak-flame.active {
+    filter: none;
+    animation: flamePulse 1.5s infinite alternate;
+}
+@keyframes flamePulse {
+    0% { transform: scale(1); filter: drop-shadow(0 0 2px rgba(237, 137, 54, 0.4)); }
+    100% { transform: scale(1.15); filter: drop-shadow(0 0 6px rgba(237, 137, 54, 0.9)); }
+}
 
+
+
+
+/* Visible-content sizing: explicit height prevents narrow PNGs being width-limited. */
+.city-viewport { min-height:0; --scene-height:260px; gap:24px; }
+.street-slot { width:calc(var(--scene-height) * var(--target-height) * var(--sprite-aspect) / var(--visible-fraction) + 24px); min-width:62px; }
+.street-slot .building-sprite[class] { width:auto; height:calc(var(--scene-height) * var(--target-height) / var(--visible-fraction)); max-height:none; max-width:none; flex-shrink:0; margin-bottom:calc(-1 * var(--scene-height) * var(--target-height) * var(--bottom-padding) / var(--visible-fraction)); animation:none; }
+.resizing * { transition:none !important; }
+.resize-handle { touch-action:none; }
+.hud { gap:8px; flex-wrap:wrap; flex-shrink:0; font-size:12px; }
+.hud-resources { gap:8px; }
+.hud-btn { white-space:nowrap; }
+.modal { max-height:calc(100vh - 60px); overflow-y:auto; box-sizing:border-box; }
+.difficulty-dialog { width:min(660px,94vw); }
+.difficulty-option { display:flex; align-items:flex-start; gap:10px; padding:10px; margin:7px 0; border:1px solid #c8d6e5; border-radius:8px; cursor:pointer; }
+.difficulty-option:has(input:checked) { background:#e9f1fb; border-color:#5790ca; }
+.difficulty-option small { display:block; margin-top:4px; line-height:1.45; }
+.difficulty-confirmation { padding:10px; background:#fff0cd; color:#4e3b13; border-radius:6px; }
+.forest-viewport { flex:1; min-height:0; position:relative; overflow:auto hidden; border-radius:9px; background:#283669; }
+.winter-scene { position:relative; height:100%; margin-inline:auto; width:calc(var(--forest-height,300px) * 3); background:url('images/advent/forest-reference-base.png') center / 100% 100% no-repeat; isolation:isolate; overflow:hidden; }
+.forest-object { position:absolute; border:0; padding:0; background:none; cursor:pointer; transform-origin:50% 90%; color:inherit; }
+.forest-object:disabled { cursor:default; opacity:1; }
+.forest-object:focus-visible { outline:2px solid #fff3b0; outline-offset:3px; border-radius:6px; }
+.forest-object:not(:disabled):hover { filter:brightness(1.13) drop-shadow(0 0 3px #f7e9bc); }
+.forest-sprite { display:block; width:100%; height:100%; overflow:hidden; position:relative; pointer-events:none; }
+.forest-sprite img { position:absolute; max-width:none; image-rendering:pixelated; }
+.advent-panel { position:sticky; left:12px; bottom:12px; margin-top:-38px; width:max-content; max-width:calc(100% - 24px); z-index:20; padding:8px 12px; border:1px solid #d5e0ef66; border-radius:9px; background:#15233be8; box-shadow:0 3px 20px #1115; color:#f1f5ff; font-size:12px; }
+.advent-panel[open] { position:absolute; bottom:12px; width:290px; }
+.advent-panel summary { cursor:pointer; font-weight:600; }
+.advent-panel p { margin:8px 0; }
+.advent-panel small { display:block; margin-top:9px; color:#bccce3; line-height:1.4; }
+.advent-grid { display:grid; grid-template-columns:repeat(8,1fr); gap:5px; }
+.advent-grid button { border:1px solid #7891b466; border-radius:4px; background:#2b3b58; color:#d5e2f5; padding:5px 0; }
+.advent-grid .completed { background:#eed49b; color:#433615; cursor:pointer; }
+.advent-grid .date-locked { opacity:.45; }
+.forest-effects { position:sticky; bottom:12px; left:calc(100% - 190px); margin-top:-30px; width:max-content; display:flex; gap:4px; z-index:15; color:white; background:#15233bba; border-radius:5px; }
+.weather-canvas { position:absolute; inset:0; width:100%; height:100%; z-index:900; pointer-events:none; }
+body > .weather-canvas { position:fixed; z-index:3000; }
+.red-nose { position:absolute; left:88%; top:27.5%; width:8%; height:5.5%; aspect-ratio:1; border-radius:50%; background:#ef3449; box-shadow:0 0 5px #ff5e76; pointer-events:none; }
+.snowball { position:absolute; width:7px; height:7px; border-radius:50%; background:#fff; z-index:8; }
+.forest-bird { position:absolute; width:9px; height:5px; border-radius:70% 70% 40% 40%; background:#49374e; border-bottom:2px solid #ecb580; z-index:7; }
+.forest-icicles { position:absolute; width:3%; height:4%; padding:0; border:0; background:none; cursor:pointer; z-index:5; }
+.icicle-cluster { position:absolute; top:36%; left:15%; width:70%; height:16%; background:linear-gradient(#e9faff,#9ccee8); clip-path:polygon(0 0,100% 0,92% 10%,87% 90%,80% 10%,65% 10%,60% 100%,53% 10%,38% 10%,32% 80%,26% 10%,14% 10%,8% 65%); }
+.forest-icicles .icicle-cluster { inset:0; width:100%; height:100%; }
+@media (max-width:800px) { .milestone-forecast {display:none;} .hud-center {gap:4px;} .hud {padding:4px 6px; gap:4px;} .hud-btn {font-size:11px; padding:3px 5px;} }
+@media (prefers-reduced-motion:reduce) { *,*::before,*::after {animation:none !important;transition:none !important;scroll-behavior:auto !important;} }
+
+.sprite-motion-layer { position:absolute; inset:0; pointer-events:none; }
+
+/* Scene and artwork share the proportions of the reference. */
+.forest-object > .forest-sprite:not(.sprite-motion-layer) { position:absolute; bottom:0; left:0; right:0; margin-inline:auto; }
+.cabin-reference-gingerbread { clip-path:polygon(5% 40%, 39% 4%, 50% 9%, 50% 0, 62% 0, 64% 12%, 91% 35%, 93% 63%, 100% 83%, 98% 97%, 6% 96%, 5% 72%); }
+.scarf-reference { clip-path:polygon(8% 2%, 90% 1%, 88% 34%, 62% 36%, 63% 88%, 45% 99%, 12% 92%, 18% 33%, 5% 27%); }
+.forest-cabin-windows { position:absolute; inset:0; pointer-events:none; }
+.forest-cabin-windows i { position:absolute; background:#ffbe69; box-shadow:0 0 7px 2px #ffb050; opacity:.65; width:5%; height:7%; }
+.forest-cabin-windows i:nth-child(1) { left:34%; top:36%; }
+.forest-cabin-windows i:nth-child(2) { left:43.5%; top:67%; }
+.forest-cabin-windows i:nth-child(3) { left:64.5%; top:65.2%; }
+.forest-cabin-windows i:nth-child(4) { left:74.5%; top:65.2%; }
+
+[data-object="reindeer"] .forest-sprite, [data-object="santa"] .forest-sprite { scale:-1 1; }
+[data-object="reindeer"] .red-nose { left:12%; top:28%; width:8%; height:auto; }
+.forest-ice-chip { background:#e9faff; box-shadow:0 0 2px #c5ebff; z-index:9; }
+.forest-ember { background:#ffd083; box-shadow:0 0 5px #ff8a36; z-index:8; }
+.forest-perching-bird { z-index:7; }

@@ -1,0 +1,87 @@
+const { chromium }=require('playwright');
+const assert=require('node:assert/strict');
+const path=require('node:path');
+const {pathToFileURL}=require('node:url');
+const fs=require('node:fs');
+const output=process.env.ANKICITY_TEST_OUTPUT || '/tmp/ankicity-ui-test';
+fs.mkdirSync(output,{recursive:true});
+(async()=>{
+ const browser=await chromium.launch({headless:true});
+ const page=await browser.newPage({viewport:{width:1280,height:500},deviceScaleFactor:1});
+ const errors=[];page.on('pageerror',e=>errors.push(String(e)));page.on('response',r=>{if(r.status()>=400)errors.push(`${r.status()} ${r.url()}`)});
+ const url=pathToFileURL(process.env.ANKICITY_PREVIEW || path.join(__dirname,'preview.html')).href;
+ await page.goto(url+'?initial');await page.locator('.difficulty-dialog').waitFor({state:'visible'});
+ assert.equal(await page.locator('.difficulty-option').count(),3);
+ await page.getByRole('button',{name:'Confirm difficulty',exact:true}).click();await page.waitForTimeout(300);
+ assert.equal(await page.locator('.difficulty-dialog').count(),0);
+ await page.locator('#hud-btn-difficulty').click();await page.locator('input[value="hard"]').check();
+ await page.getByRole('button',{name:'Continue',exact:true}).click();
+ assert.equal(await page.locator('.difficulty-confirmation').isVisible(),true);
+ await page.getByRole('button',{name:'Confirm change',exact:true}).click();await page.waitForTimeout(300);
+ assert.equal(await page.locator('#hud-btn-difficulty').innerText(),'Hard');
+ await page.screenshot({path:path.join(output,'city-1280.png')});
+ console.log('PASS difficulty selection + switching confirmation');
+ const heights=await page.locator('.building-sprite.level-4').evaluateAll(nodes=>nodes.map(n=>({name:n.alt,height:n.getBoundingClientRect().height*Number(n.closest('.street-slot').style.getPropertyValue('--visible-fraction'))})));
+ console.log('Level 4 heights',JSON.stringify(heights));
+ assert.ok(heights.every(h=>h.height>100));
+ const normalHeights=heights.filter(h=>!h.name.startsWith('TOWNHALL')).map(h=>h.height);assert.ok(Math.max(...normalHeights)-Math.min(...normalHeights)<2);
+ await page.locator('#hud-btn-forest').click();await page.evaluate(()=>{toggleForest();toggleForest();});
+ await page.waitForTimeout(1700);
+ assert.equal(await page.locator('.winter-scene').count(),1);
+ assert.equal(await page.locator('.forest-object').count(),17);
+ assert.equal(await page.locator('body > .weather-canvas').count(),0);
+ await page.locator('.forest-object img').evaluateAll(nodes=>Promise.all(nodes.map(n=>n.decode())));
+ await page.screenshot({path:path.join(output,'forest-1280.png')});
+ console.log('PASS navigation transition lock + asset loading');
+ for(let day=1;day<=24;day++){
+  const play = await page.evaluate(day => {
+   cleanupForest();
+   renderApp();
+   const scene = document.querySelector('.winter-scene');
+   const count = () => scene.getAnimations({subtree:true}).length;
+   const first = playAdvent(day);
+   const tracks = count();
+   const duplicate = playAdvent(day);
+   return {first, duplicate, tracks, afterDuplicate:count()};
+  }, day);
+  assert.equal(play.first, true, `Day ${day} did not start`);
+  assert.equal(play.duplicate, false, `Day ${day} allowed a second replay`);
+  assert.equal(play.afterDuplicate, play.tracks, `Day ${day} added duplicate animation tracks`);
+ }
+ await page.waitForTimeout(4300);
+ assert.equal(await page.locator('[data-object="santa"]').isVisible(),true);
+ assert.equal(await page.locator('.winter-scene').evaluate(n=>n.getAnimations({subtree:true}).length),0);
+ assert.equal(await page.locator('.winter-scene .weather-canvas').count(),0);
+ console.log('PASS all 24 interactions, duplicate clicks, resting Santa and cleanup');
+ for(const size of [{width:800,height:250},{width:1440,height:800}]){
+  await page.setViewportSize(size);await page.waitForTimeout(150);
+  await page.screenshot({path:path.join(output,`forest-${size.width}.png`)});
+  assert.ok(await page.locator('.winter-scene').evaluate(n=>n.clientHeight>50));
+  const ratio=await page.locator('[data-object="child-red"] .forest-sprite').evaluate(n=>{const box=n.getBoundingClientRect();return box.width/box.height;});assert.ok(ratio>.40 && ratio<.48,'character proportions changed with resize');
+ }
+ await page.locator('#hud-btn-forest').click();await page.waitForTimeout(1700);
+ assert.equal(await page.locator('.city-viewport').count(),1);
+ console.log('PASS return transition + responsive window sizes');
+ // Event coalescing without Qt: 50 moves in one frame must send at most one update.
+ await page.evaluate(()=>{bridgeCalls.length=0;const h=document.querySelector('.resize-handle');
+   h.dispatchEvent(new PointerEvent('pointerdown',{button:0,pointerId:1,screenY:100,bubbles:true}));
+   for(let i=0;i<50;i++)handleMouseMove({screenY:100+i});});
+ await page.waitForTimeout(60);await page.evaluate(()=>handleMouseUp());
+ const calls=await page.evaluate(()=>bridgeCalls.filter(m=>m.startsWith('ankicity:resize')));
+ assert.ok(calls.filter(m=>m.startsWith('ankicity:resize:')).length<=1);
+ assert.equal(calls.filter(m=>m.startsWith('ankicity:resize_end:')).length,1);
+ console.log('PASS resize event coalescing');
+ await page.emulateMedia({reducedMotion:'reduce'});await page.locator('#hud-btn-forest').click();
+ assert.equal(await page.locator('.winter-scene').count(),1);
+ await page.evaluate(()=>playAdvent(24));assert.equal(await page.locator('.winter-scene').evaluate(n=>n.getAnimations({subtree:true}).length),0);
+ console.log('PASS reduced motion');
+ await page.goto(url+'?empty');await page.locator('#hud-btn-forest').click();
+ assert.equal(await page.locator('.forest-object').count(),3);
+ assert.equal(await page.locator('.advent-panel summary').innerText(),'❄ 0/24 · Returns December 1');
+ await page.goto(url+'?delayed');await page.locator('#hud-btn-forest').waitFor({state:'visible'});
+ assert.equal(await page.evaluate(()=>bridgeCalls.filter(c=>c==='ankicity:ready').length),1);
+ console.log('PASS delayed Anki bridge startup');
+ assert.deepEqual(errors,[]);
+ console.log('PASS date-locked empty scene; zero JavaScript errors');
+ await browser.close();
+})().catch(e=>{console.error(e);process.exit(1)});

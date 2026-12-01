@@ -3,17 +3,17 @@ import json
 import os
 from aqt import mw, gui_hooks
 from aqt.webview import AnkiWebView
-from PyQt6.QtCore import QUrl
-from PyQt6.QtWidgets import QSizePolicy
+from aqt.qt import QUrl, QSizePolicy
 
 from . import db
 from . import engine
 from . import exporter
+from . import gameplay
+from copy import deepcopy
 
 # Global reference to prevent garbage collection
 city_view_instance = None
 dashboard_visible = True
-previous_config = None
 
 def validate_and_sanitize_street(street) -> list:
     default_lineup = [
@@ -92,15 +92,18 @@ def validate_and_sanitize_street(street) -> list:
         except:
             tier = 1
             
-        cell_dict = {"id": clean_id, "tier": tier}
+        cell_dict = dict(item)
+        cell_dict.update(id=clean_id, tier=tier)
         if "skin" in item:
             cell_dict["skin"] = item["skin"]
         if "extra_pop" in item:
             cell_dict["extra_pop"] = item["extra_pop"]
+        if "extra_double" in item:
+            cell_dict["extra_double"] = item["extra_double"]
             
         sanitized.append(cell_dict)
         
-    if len(sanitized) == 0 or len(sanitized) != len(default_lineup):
+    if len(sanitized) == 0:
         return default_lineup
         
     return sanitized
@@ -125,49 +128,25 @@ def recalculate_efficiency(config: dict) -> dict:
     return config
 
 
-def check_daily_streak_reward(config: dict) -> dict:
-    """Checks if a new day has started, and awards 1-4 free resources based on consecutive study streak."""
+def check_new_day_resets(config: dict) -> dict:
+    """Resets daily limits and variables at the start of a new calendar day."""
     if not mw.col:
         return config
-        
     try:
         cutoff = mw.col.sched.day_cutoff
-        last_claim = config.get("last_streak_claim_cutoff", 0)
+        last_reset = config.get("last_new_day_reset_cutoff", 0)
         
-        # If it's a new scheduler day (using a 12-hour tolerance to prevent timezone/clock changes from causing double claims)
-        if last_claim == 0 or cutoff - last_claim > 43200:
-            # Reset daily claimed milestones
+        # Migration/first run of this update: initialize the timestamp but do NOT clear progress
+        if last_reset == 0:
+            config["last_new_day_reset_cutoff"] = cutoff
+            return config
+            
+        # If it's a new scheduler day (using a 12-hour tolerance)
+        if cutoff - last_reset > 43200:
             config["claimed_streak_milestones_today"] = []
-            
-            installation_time = config.get("installation_time", 0)
-            streak = db.get_streak(installation_time)
-            
-            # If they have a streak of at least 1 day, roll rewards
-            if streak >= 1:
-                count = min(streak, 4)
-                rewards = {"straw": 0, "wood": 0, "stone": 0, "gold": 0}
-                for _ in range(count):
-                    res = engine.roll_resource(config.get("street_lineup", []))
-                    rewards[res] = rewards.get(res, 0) + 1
-                    
-                # Add to inventory
-                resources = config.get("resources", {"straw": 0, "wood": 0, "stone": 0, "gold": 0})
-                for r, c in rewards.items():
-                    resources[r] = resources.get(r, 0) + c
-                config["resources"] = resources
-                
-                # Store pending reward for modal popup display
-                config["pending_streak_reward"] = {
-                    "streak": streak,
-                    "rewards": rewards
-                }
-                
-            # Lock the day so we don't check again today
-            config["last_streak_claim_cutoff"] = cutoff
-            
+            config["last_new_day_reset_cutoff"] = cutoff
     except Exception as e:
-        print(f"Anki-City Error in check_daily_streak_reward: {e}")
-        
+        print(f"Anki-City Error in check_new_day_resets: {e}")
     return config
 
 
@@ -187,22 +166,8 @@ def check_daily_artisan_draw(config: dict) -> dict:
             config["artisan_reviews_remaining"] = 0
             config["artisan_reviews_clicked"] = 0
             
-            # Generate artisan options
-            artisans = ["builder", "merchant", "haggler", "alchemist"]
-            last_chosen = config.get("last_chosen_artisan")
-            
-            if last_chosen is None:
-                # If they have not chosen anyone before, show all 4
-                drawn = artisans
-            else:
-                # Pool: exclude last chosen
-                pool = [a for a in artisans if a != last_chosen]
-                if len(pool) < 3:
-                    pool = artisans
-                # Draw exactly 3 unique options
-                drawn = random.sample(pool, 3)
-                
-            config["artisan_options"] = drawn
+            # Always show all 4 options
+            config["artisan_options"] = ["builder", "merchant", "haggler", "alchemist"]
             config["last_artisan_draw_cutoff"] = cutoff
             
     except Exception as e:
@@ -271,9 +236,15 @@ def show_custom_notification(text: str):
     mw.reviewer.web.eval(js)
 
 
+# Replaced modal with standard bottom-right toast notification to prevent workflow distraction
+
+
+
 class CityWebView(AnkiWebView):
     def __init__(self):
         super().__init__(title="Anki-City Dashboard")
+        # Anki passes the explicitly registered context to the global message hook.
+        self.set_bridge_command(self.defaultOnBridgeCmd, self)
         self.addon_package = mw.addonManager.addonFromModule(__name__)
         
         # UI sizing policy - height is set dynamically based on user preferences
@@ -299,9 +270,12 @@ class CityWebView(AnkiWebView):
             <meta charset="utf-8">
             <base href="/_addons/{self.addon_package}/web/">
             <link rel="stylesheet" href="style.css?t={t}">
+            <script src="building_metrics.js?t={t}" defer></script>
+            <script src="advent_assets.js?t={t}" defer></script>
+            <script src="advent.js?t={t}" defer></script>
             <script src="app.js?t={t}" defer></script>
         </head>
-        <body>
+        <body data-ankicity-host="true">
             <div id="app"></div>
         </body>
         </html>
@@ -318,18 +292,19 @@ class CityWebView(AnkiWebView):
         config = mw.addonManager.getConfig(self.addon_package) or {}
         
         orig_streak_cutoff = config.get("last_streak_claim_cutoff", 0)
-        config = check_daily_streak_reward(config)
-        streak_changed = config.get("last_streak_claim_cutoff", 0) != orig_streak_cutoff
-        
         orig_draw_cutoff = config.get("last_artisan_draw_cutoff", 0)
         config = check_daily_artisan_draw(config)
         draw_changed = config.get("last_artisan_draw_cutoff", 0) != orig_draw_cutoff
+        
+        orig_reset_cutoff = config.get("last_new_day_reset_cutoff", 0)
+        config = check_new_day_resets(config)
+        reset_changed = config.get("last_new_day_reset_cutoff", 0) != orig_reset_cutoff
         
         # Sanitize street lineup to prevent invalid configurations
         config["street_lineup"] = validate_and_sanitize_street(config.get("street_lineup", []))
         
         # Safely migrate configuration properties for milestones without resetting levels/resources
-        needs_save = streak_changed or draw_changed
+        needs_save = reset_changed or draw_changed
         if "last_milestone_claimed" not in config:
             config["last_milestone_claimed"] = 0
             needs_save = True
@@ -356,6 +331,10 @@ class CityWebView(AnkiWebView):
             
         streak_details = db.get_streak_details(config.get("installation_time", 0))
         
+        # Check if the private birthday skin file exists locally
+        addon_dir = os.path.dirname(__file__)
+        has_birthday_skin = os.path.exists(os.path.join(addon_dir, "web", "images", "skins", "BirthdaySkin.png"))
+        
         data = {
             "resources": config.get("resources", {"straw": 0, "wood": 0, "stone": 0, "gold": 0}),
             "current_counter": config.get("current_counter", 20),
@@ -364,9 +343,14 @@ class CityWebView(AnkiWebView):
             "street_lineup": config.get("street_lineup", []),
             "unlocked_cosmetics": config.get("unlocked_cosmetics", ["default"]),
             "unlocked_skins": config.get("unlocked_skins", ["default"]),
-            "streak": streak_details["days"],
-            "streak_milestone": streak_details["milestone"],
-            "costs": engine.BUILDING_COSTS,
+            "has_birthday_skin": has_birthday_skin,
+            "streak": streak_details["streak_50"],
+            "streak_milestone": 0,
+            "streak_details": streak_details,
+            "costs": {key: engine.scale_building_cost(cost, int(key.rsplit("lvl", 1)[1]), config.get("difficulty", "normal")) for key, cost in engine.BUILDING_COSTS.items()},
+            "building_quotes": engine.building_quotes(config),
+            "difficulty": config.get("difficulty"),
+            "advent": gameplay.advent_status(config),
             "pending_milestones": config.get("pending_milestones", []),
             "pending_streak_reward": config.get("pending_streak_reward", None),
             "last_milestone_claimed": config.get("last_milestone_claimed", 0),
@@ -378,28 +362,38 @@ class CityWebView(AnkiWebView):
             "artisan_reviews_remaining": config.get("artisan_reviews_remaining", 0),
             "artisan_reviews_clicked": config.get("artisan_reviews_clicked", 0),
             "artisan_options": config.get("artisan_options", None),
-            "haggler_discount": config.get("haggler_discount", None)
+            "haggler_discount": config.get("haggler_discount", None),
+            "last_chosen_artisan": config.get("last_chosen_artisan", None)
         }
         self.send_to_js("state_update", data)
 
 
     def on_js_message(self, handled: tuple[bool, any], message: str, context: any) -> tuple[bool, any]:
-        global dashboard_visible, previous_config
+        global dashboard_visible
         # Ensure message is meant for this webview
-        if not message.startswith("ankicity:"):
+        if context is not self or not message.startswith("ankicity:"):
             return handled
 
         try:
-            print(f"Anki-City Bridge Received message: {message}")
             # Parse command and payload
             # Format is "ankicity:cmd:payload"
             parts = message.split(":", 2)
             cmd = parts[1]
             payload = json.loads(parts[2]) if len(parts) > 2 else {}
             
-            config = mw.addonManager.getConfig(self.addon_package) or {}
-            
+            # Drag updates avoid config reads/writes and full city rendering.
+            if cmd == "resize":
+                height = max(150, min(800, int(payload["height"])))
+                if height != self.height():
+                    self.setFixedHeight(height)
+                return True, "resized"
+            config = deepcopy(mw.addonManager.getConfig(self.addon_package) or {})
+            before_config = deepcopy(config)
+
             if cmd == "ready":
+                reconcile_config(config)
+                gameplay.ensure_journal(config, mw.col.sched.day_cutoff, db.get_today_reviews())
+                before_config = deepcopy(config)
                 if config.get("installation_time", 0) == 0:
                     import time
                     config["installation_time"] = int(time.time())
@@ -454,12 +448,11 @@ class CityWebView(AnkiWebView):
                     needs_save = True
                 
                 config = recalculate_efficiency(config)
-                mw.addonManager.writeConfig(self.addon_package, config)
+                save_action(self.addon_package, config, before_config)
                 self.refresh_ui()
                 return True, "ready_acknowledged"
                     
             elif cmd == "upgrade":
-                previous_config = None
                 index = payload["index"]
                 street = config.get("street_lineup", [])
                 if 0 <= index < len(street):
@@ -478,11 +471,21 @@ class CityWebView(AnkiWebView):
                             return True, "success"
                             
                         # Apply Haggler discount if active
-                        cost = engine.get_building_upgrade_cost(current_id, next_tier, config.get("haggler_discount"))
+                        cost = engine.get_building_upgrade_cost(current_id, next_tier, config.get("haggler_discount"), index, config.get("difficulty", "normal"))
                         
                         if engine.can_afford(config["resources"], cost):
                             config["resources"] = engine.deduct_resources(config["resources"], cost)
                             cell["tier"] = next_tier
+                            
+                            # Consume Haggler discount if applied to this specific building
+                            haggler_discount = config.get("haggler_discount")
+                            if engine.discount_matches(haggler_discount, current_id, index, next_tier):
+                                claim_key = haggler_discount.get("claim_key")
+                                if claim_key:
+                                    consumed = config["review_journal"].setdefault("consumed_haggler", [])
+                                    if claim_key not in consumed:
+                                        consumed.append(claim_key)
+                                config["haggler_discount"] = None
                             
                             # Crafting Hut upgrade custom random artisan level up
                             if current_id == "CRAFTING_HUT":
@@ -512,7 +515,7 @@ class CityWebView(AnkiWebView):
                                     self.send_to_js("toast", {"message": msg})
                                 config["pending_artisan_notifications"] = []
                                 
-                            mw.addonManager.writeConfig(self.addon_package, config)
+                            save_action(self.addon_package, config, before_config)
                             self.refresh_ui()
                         else:
                             self.send_to_js("error", {"message": f"Cannot afford upgrade to Tier {next_tier}!"})
@@ -520,46 +523,38 @@ class CityWebView(AnkiWebView):
                         self.send_to_js("error", {"message": "Building is already at maximum level!"})
                         
             elif cmd == "claim_milestone":
-                previous_config = None
                 threshold = payload.get("threshold")
                 pending = config.get("pending_milestones", [])
                 config["pending_milestones"] = [m for m in pending if m.get("threshold") != threshold]
-                mw.addonManager.writeConfig(self.addon_package, config)
+                save_action(self.addon_package, config, before_config)
                 self.refresh_ui()
                 return True, "success"
                 
             elif cmd == "claim_streak_reward":
-                previous_config = None
                 config["pending_streak_reward"] = None
-                mw.addonManager.writeConfig(self.addon_package, config)
+                save_action(self.addon_package, config, before_config)
                 self.refresh_ui()
                 return True, "success"
                 
             elif cmd == "trade":
-                previous_config = None
                 from_res = payload["from_res"]
                 to_res = payload["to_res"]
                 success, updated_res, msg = engine.trade_resources(config["resources"], from_res, to_res, config.get("street_lineup", []))
                 
                 if success:
                     config["resources"] = updated_res
-                    mw.addonManager.writeConfig(self.addon_package, config)
+                    save_action(self.addon_package, config, before_config)
                     self.refresh_ui()
                     self.send_to_js("toast", {"message": msg})
                 else:
                     self.send_to_js("error", {"message": msg})
                     
-            elif cmd == "resize":
-                height = int(payload["height"])
-                height = max(150, min(800, height))
-                self.setFixedHeight(height)
-                
             elif cmd == "resize_end":
                 height = int(payload["height"])
                 height = max(150, min(800, height))
                 config = mw.addonManager.getConfig(self.addon_package) or {}
                 config["widget_height"] = height
-                mw.addonManager.writeConfig(self.addon_package, config)
+                save_action(self.addon_package, config, before_config)
                 self.setFixedHeight(height)
                 
             elif cmd == "hide_dashboard":
@@ -574,7 +569,6 @@ class CityWebView(AnkiWebView):
                 exporter.export_city_snapshot(payload["image_data"])
                 
             elif cmd == "set_house_skin":
-                previous_config = None
                 index = payload["index"]
                 skin_id = payload["skin_id"]
                 
@@ -585,13 +579,12 @@ class CityWebView(AnkiWebView):
                         unlocked = config.get("unlocked_skins", ["default"])
                         if skin_id in unlocked:
                             cell["skin"] = skin_id
-                            mw.addonManager.writeConfig(self.addon_package, config)
+                            save_action(self.addon_package, config, before_config)
                             self.refresh_ui()
                         else:
                             self.send_to_js("error", {"message": "Skin not unlocked!"})
                             
             elif cmd == "buy_house_skin":
-                previous_config = None
                 skin_id = payload["skin_id"]
                 index = payload.get("index")
                 skin_costs = {
@@ -625,76 +618,73 @@ class CityWebView(AnkiWebView):
                             if cell.get("id") == "HOUSE" and cell.get("tier") == 4:
                                 cell["skin"] = skin_id
                                 
-                    mw.addonManager.writeConfig(self.addon_package, config)
+                    save_action(self.addon_package, config, before_config)
                     self.refresh_ui()
                     self.send_to_js("toast", {"message": "Successfully unlocked skin!"})
                 else:
                     self.send_to_js("error", {"message": "Cannot afford to unlock this skin!"})
                     
             elif cmd == "select_artisan":
-                previous_config = None
-                artisan_id = payload["artisan_id"]
-                if artisan_id not in ["builder", "merchant", "haggler", "alchemist"]:
-                    self.send_to_js("error", {"message": "Invalid artisan ID."})
-                    return True, "success"
-                    
-                options = config.get("artisan_options")
-                if not options or artisan_id not in options:
-                    self.send_to_js("error", {"message": "Artisan choice not available today!"})
-                    return True, "success"
-                    
-                # Query reviews done today and credit them toward the artisan's shift
-                today_reviews = db.get_today_reviews()
-                
-                config["active_artisan"] = artisan_id
-                config["artisan_reviews_clicked"] = today_reviews
-                
-                levels = config.get("artisan_levels", {"builder": 1, "merchant": 1, "haggler": 1, "alchemist": 1})
-                level = levels.get(artisan_id, 1)
-                
-                if artisan_id == "merchant":
-                    target = 200
-                else:
-                    target = 100
-                    
-                config["artisan_reviews_remaining"] = max(0, target - today_reviews)
-                
-                # Check and apply rewards immediately if threshold(s) were already passed
-                if "pending_artisan_notifications" not in config:
-                    config["pending_artisan_notifications"] = []
-                    
-                if artisan_id == "merchant":
-                    if today_reviews >= 200:
-                        config = engine.apply_artisan_effect(config, artisan_id, level, 100)
-                        config = engine.apply_artisan_effect(config, artisan_id, level, 200)
-                        config["active_artisan"] = None
-                    elif today_reviews >= 100:
-                        config = engine.apply_artisan_effect(config, artisan_id, level, 100)
-                else:
-                    if today_reviews >= 100:
-                        config = engine.apply_artisan_effect(config, artisan_id, level, 100)
-                        config["active_artisan"] = None
-                        
-                if config["active_artisan"] is None:
-                    config["pending_artisan_notifications"].append(
-                        f"👋 {artisan_id.capitalize()}'s shift has ended!"
-                    )
-                    
-                config["last_chosen_artisan"] = artisan_id
-                config["artisan_options"] = None
-                config["haggler_discount"] = None
-                
-                # Display any pending notifications immediately
-                notifications = config.get("pending_artisan_notifications", [])
-                if notifications:
-                    for msg in notifications:
-                        self.send_to_js("toast", {"message": msg})
-                    config["pending_artisan_notifications"] = []
-                
+                gameplay.choose_artisan(config, payload["artisan_id"], mw.col.sched.day_cutoff, db.get_today_reviews())
                 mw.addonManager.writeConfig(self.addon_package, config)
                 self.refresh_ui()
-                self.send_to_js("toast", {"message": f"{artisan_id.capitalize()} is now active!"})
-                
+
+            elif cmd == "advent_animation_seen":
+                key = f'{int(payload["year"])}:{int(payload["day"])}'
+                reward = config.get("review_journal", {}).get("advent_rewards", {}).get(key)
+                if reward:
+                    reward["animation_seen"] = True
+                    mw.addonManager.writeConfig(self.addon_package, config)
+
+            elif cmd == "set_difficulty":
+                difficulty = payload.get("difficulty")
+                if difficulty not in gameplay.DIFFICULTIES:
+                    raise ValueError("Invalid difficulty")
+                config["difficulty"] = difficulty
+                save_action(self.addon_package, config, before_config)
+                self.refresh_ui()
+
+            elif cmd == "unlock_birthday_skin":
+                code = payload.get("code", "").strip()
+                if code.lower() == "happybirthday":
+                    addon_dir = os.path.dirname(__file__)
+                    dest_path = os.path.join(addon_dir, "web", "images", "skins", "BirthdaySkin.png")
+                    
+                    if os.path.exists(dest_path):
+                        unlocked = config.get("unlocked_skins", ["default"])
+                        if "BirthdaySkin" not in unlocked:
+                            config["unlocked_skins"] = unlocked + ["BirthdaySkin"]
+                            save_action(self.addon_package, config, before_config)
+                        self.refresh_ui()
+                        self.send_to_js("toast", {"message": "🎉 Birthday skin unlocked!"})
+                        return True, "success"
+                        
+                    # Otherwise, download the skin
+                    import urllib.request
+                    url = config.get("birthday_skin_url", "https://raw.githubusercontent.com/username/ankicity-skins/main/birthday_present.png")
+                    try:
+                        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                        req = urllib.request.Request(
+                            url, 
+                            headers={'User-Agent': 'Mozilla/5.0'}
+                        )
+                        with urllib.request.urlopen(req, timeout=10) as response:
+                            with open(dest_path, "wb") as f:
+                                f.write(response.read())
+                                
+                        unlocked = config.get("unlocked_skins", ["default"])
+                        if "BirthdaySkin" not in unlocked:
+                            config["unlocked_skins"] = unlocked + ["BirthdaySkin"]
+                            save_action(self.addon_package, config, before_config)
+                            
+                        self.refresh_ui()
+                        self.send_to_js("toast", {"message": "🎉 Birthday skin downloaded and unlocked!"})
+                    except Exception as download_err:
+                        print(f"Error downloading birthday skin: {download_err}")
+                        self.send_to_js("error", {"message": f"Download failed: {download_err}"})
+                else:
+                    self.send_to_js("error", {"message": "Invalid secret code."})
+                    
             return True, "success"
         except Exception as e:
             print(f"Anki-City Bridge Error: {e}")
@@ -802,79 +792,77 @@ def show_in_study_notification(awarded: str, doubled: bool):
     """
     mw.reviewer.web.eval(js)
 
+def save_action(package, config, before):
+    gameplay.record_action(config, before)
+    mw.addonManager.writeConfig(package, config)
+
+
+def reconcile_config(config):
+    journal = config.get("review_journal")
+    if not journal or not mw.col:
+        return False
+    ids = [e["revlog"] for e in journal["events"] if e["type"] == "review"]
+    existing = set()
+    for offset in range(0, len(ids), 500):
+        batch = ids[offset:offset + 500]
+        marks = ','.join('?' for _ in batch)
+        existing.update(mw.col.db.list(f"SELECT id FROM revlog WHERE id IN ({marks})", *batch))
+    return gameplay.reconcile_reviews(config, existing)
+
+
 def on_card_answered(reviewer, card, ease):
-    global previous_config
-    addon_package = mw.addonManager.addonFromModule(__name__)
-    config = mw.addonManager.getConfig(addon_package)
-    if not config:
+    if not mw.col or card is None:
         return
-        
-    # Save copy of the current state for undo protection
-    import copy
-    previous_config = copy.deepcopy(config)
-    
-    # Check for daily draw reset before processing reviews
-    config = check_daily_artisan_draw(config)
-        
-    # Process card answer to reward progression
-    config, awarded, doubled = engine.process_card_answer(config)
-    
-    # Check for daily study streak milestones reached today
-    today_reviews = db.get_today_reviews()
-    claimed = config.get("claimed_streak_milestones_today", [])
-    milestone_hit = False
-    for threshold in [50, 100, 200, 500]:
-        if today_reviews >= threshold and threshold not in claimed:
-            claimed.append(threshold)
-            config["claimed_streak_milestones_today"] = claimed
-            
-            # Grant 1 random resource drop
-            awarded_res = engine.roll_resource(config.get("street_lineup", []))
-            resources = config.get("resources", {"straw": 0, "wood": 0, "stone": 0, "gold": 0})
-            resources[awarded_res] = resources.get(awarded_res, 0) + 1
-            config["resources"] = resources
-            
-            # Show overlay study notification
-            emoji_map = {"straw": "🌾", "wood": "🪵", "stone": "🪨", "gold": "🪙"}
-            res_emoji = emoji_map.get(awarded_res, "📦")
-            notification_msg = f"🔥 Streak milestone reached: {threshold} reviews today! Awarded 1x {res_emoji} {awarded_res.upper()}"
-            show_custom_notification(notification_msg)
-            milestone_hit = True
-            
-    # Process and display any artisan notifications
-    notifications = config.get("pending_artisan_notifications", [])
-    if notifications:
-        for msg in notifications:
-            show_custom_notification(msg)
-        config["pending_artisan_notifications"] = []
-        
-    mw.addonManager.writeConfig(addon_package, config)
-    
-    # Push update to reviewer HUD text
+    package = mw.addonManager.addonFromModule(__name__)
+    config = deepcopy(mw.addonManager.getConfig(package) or {})
+    # Recover if an older Anki version or another add-on omitted the Undo callback.
+    reconcile_config(config)
+    # Only actual review rows identify transactions. A non-review Undo is a no-op.
+    rows = mw.col.db.list("SELECT id FROM revlog WHERE cid = ? AND ease > 0 ORDER BY id DESC LIMIT 2", card.id)
+    if not rows:
+        return
+    details = db.get_streak_details(config.get("installation_time", 0))
+    awarded, doubled = gameplay.process_review(
+        config, rows[0], card.id, rows[1] if len(rows) > 1 else 0,
+        mw.col.sched.day_cutoff, db.get_today_reviews(),
+        streaks={t: details.get(f"streak_{t}", 0) for t in (50, 100, 200, 500)})
+    notifications = config.pop("pending_artisan_notifications", [])
+    mw.addonManager.writeConfig(package, config)
     update_reviewer_hud(config)
-    
-    # Trigger overlay notification if resource was earned
+    for message in notifications:
+        show_custom_notification(message)
     if awarded:
         show_in_study_notification(awarded, doubled)
-        
-    # If a milestone was hit, refresh the city view dashboard
-    global city_view_instance
-    if milestone_hit and city_view_instance:
-        city_view_instance.refresh_ui()
+
 
 def on_state_did_undo(changes):
-    global previous_config
-    if previous_config is not None:
-        addon_package = mw.addonManager.addonFromModule(__name__)
-        mw.addonManager.writeConfig(addon_package, previous_config)
-        previous_config = None
-        
-        # Refresh current dashboard UI view
-        global city_view_instance
-        if city_view_instance:
+    if not mw.col:
+        return
+    package = mw.addonManager.addonFromModule(__name__)
+    config = deepcopy(mw.addonManager.getConfig(package) or {})
+    if reconcile_config(config):
+        mw.addonManager.writeConfig(package, config)
+        if mw.state == "review":
+            update_reviewer_hud(config)
+        if city_view_instance and city_view_instance.isVisible():
             city_view_instance.refresh_ui()
 
-gui_hooks.state_did_undo.append(on_state_did_undo)
+
+if hasattr(gui_hooks, "state_did_undo"):
+    gui_hooks.state_did_undo.append(on_state_did_undo)
+if hasattr(gui_hooks, "state_did_redo"):
+    gui_hooks.state_did_redo.append(on_state_did_undo)
+
+def checkpoint_on_profile_close():
+    package = mw.addonManager.addonFromModule(__name__)
+    config = deepcopy(mw.addonManager.getConfig(package) or {})
+    gameplay.checkpoint(config)
+    mw.addonManager.writeConfig(package, config)
+
+
+if hasattr(gui_hooks, "profile_will_close"):
+    gui_hooks.profile_will_close.append(checkpoint_on_profile_close)
+
 
 def update_reviewer_hud(config):
     next_res = config.get("next_resource", "straw")
@@ -892,7 +880,7 @@ def update_reviewer_hud(config):
     active_art = config.get("active_artisan")
     rem = config.get("artisan_reviews_remaining", 0)
     if active_art and rem > 0:
-        art_emojis = {"builder": "🛠️", "merchant": "🪙", "haggler": "🏷️", "alchemist": "🧪"}
+        art_emojis = {"builder": "🛠️", "merchant": '<span style="display:inline-block; filter: sepia(1) saturate(5) hue-rotate(10deg) brightness(1.1);">🪙</span>', "haggler": "🏷️", "alchemist": "🧪"}
         art_emoji = art_emojis.get(active_art, "👤")
         levels = config.get("artisan_levels", {})
         lvl = levels.get(active_art, 1)

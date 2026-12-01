@@ -9,6 +9,7 @@
   "cards_per_resource": 20,
   "next_resource": "straw",
   "street_lineup": [
+    {"id": "CRAFTING_HUT", "tier": 1},
     {"id": "HOUSE", "tier": 1},
     {"id": "HOUSE", "tier": 1},
     {"id": "SAWMILL", "tier": 1},

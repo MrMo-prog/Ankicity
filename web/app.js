@@ -16,10 +16,15 @@ const BUILDINGS_METADATA = {
     HOUSE: {
         name: "House",
         effects: {
-            1: "Provides basic housing. (+5 population)",
-            2: "Improves comfort. (+15 population)",
-            3: "Spacious stone design. (+50 population)",
-            4: "Grand manor style. (+120 population)"
+            1: "Provides housing for 5 people",
+            2: "Provides housing for 15 people",
+            3: "Provides housing for 50 people",
+            4: "Provides housing for 120 people"
+        },
+        upgrade_effects: {
+            2: "Improves comfort, increases population capacity by +10",
+            3: "Spacious stone design, increases population capacity by +35",
+            4: "Grand manor style, increases population capacity by +70"
         }
     },
     TOWNHALL: {
@@ -37,7 +42,7 @@ const BUILDINGS_METADATA = {
             1: "Unlocks Tavern menu. Trades Straw ➡️ Wood.",
             2: "Unlocks trading Wood ➡️ Stone.",
             3: "Unlocks trading Stone ➡️ Gold.",
-            4: "Adds grand common room. (+50 population)"
+            4: "Unlocks reverse resource trading: 1 Gold → 3 Stone and 1 Stone → 2 Wood."
         }
     },
     STRAW_MILL: {
@@ -90,6 +95,19 @@ const BUILDINGS_METADATA = {
 
 // Initial setup when JS loads
 document.addEventListener('DOMContentLoaded', () => {
+    // QWebChannel can become ready just after DOMContentLoaded. Never show mock
+    // resources in Anki while waiting for the real bridge.
+    if (document.body.dataset.ankicityHost === 'true' && typeof pycmd !== 'function') {
+        const deadline = performance.now() + 10000;
+        document.getElementById('app').textContent = 'Loading your city…';
+        const connect = () => {
+            if (typeof pycmd === 'function') pycmd('ankicity:ready');
+            else if (performance.now() < deadline) requestAnimationFrame(connect);
+            else document.getElementById('app').textContent = 'Could not load your city. Reopen the dashboard to try again.';
+        };
+        requestAnimationFrame(connect);
+        return;
+    }
     // Notify Python backend we are ready to fetch state
     if (typeof pycmd !== 'undefined') {
         pycmd("ankicity:ready");
@@ -124,6 +142,7 @@ document.addEventListener('DOMContentLoaded', () => {
 // Standard Anki listener registered globally
 window.onAnkiData = function(command, data) {
     if (command === "state_update") {
+        rememberUnlocks(data);
         state = data;
         renderApp();
     } else if (command === "error") {
@@ -331,6 +350,9 @@ function canUpgradeBuilding(index, nextTier) {
 
 // Render the application
 function renderApp() {
+    cleanupForest();
+    const oldCity=document.querySelector('.city-viewport');
+    if(oldCity)cityScroll=oldCity.scrollLeft;
     const app = document.getElementById('app');
     app.innerHTML = '';
 
@@ -358,10 +380,11 @@ function renderApp() {
     }
 
     const pop = getPopulation();
+    const debtHint = res => state.resources[res] < 0 ? 'Undo correction: future earnings repay this balance. Your purchases are preserved.' : res.charAt(0).toUpperCase()+res.slice(1);
     const nextMilestonePop = (Math.floor(pop / 100) + 1) * 100;
     const progress = Math.max(0, Math.min(100, ((state.cards_per_resource - state.current_counter) / state.cards_per_resource) * 100));
 
-    const nextEmojiMap = { straw: '🌾', wood: '🪵', stone: '🪨', gold: '🪙' };
+    const nextEmojiMap = { straw: '🌾', wood: '🪵', stone: '🪨', gold: '<span class="gold-emoji">🪙</span>' };
     const nextLabel = nextEmojiMap[state.next_resource] || state.next_resource;
 
     let artisanHtml = '';
@@ -369,10 +392,10 @@ function renderApp() {
         const artName = state.active_artisan.charAt(0).toUpperCase() + state.active_artisan.slice(1);
         const artLvl = state.artisan_levels ? (state.artisan_levels[state.active_artisan] || 1) : 1;
         artisanHtml = `
-            <div class="active-artisan-widget" title="${artName} (Level ${artLvl}) is active!">
+            <div class="active-artisan-widget" id="hud-btn-crafting" style="cursor: pointer;" title="Click to view Artisan details!">
                 <img src="images/characters/${state.active_artisan}.png" class="artisan-thumbnail">
                 <div class="artisan-info">
-                    <span class="artisan-name">${artName} Lvl ${artLvl}</span>
+                    <span class="artisan-name">${artName} Lvl ${artLvl} (Active)</span>
                     <span class="artisan-remaining">${state.artisan_reviews_remaining} left</span>
                 </div>
             </div>
@@ -381,17 +404,21 @@ function renderApp() {
         artisanHtml = `
             <button class="hud-btn pulsing-btn" id="hud-btn-crafting" style="background:#e53e3e; color:white; font-weight:bold; border-color:#e53e3e;" title="Select your daily artisan!">🛠️ Choose Artisan!</button>
         `;
+    } else {
+        artisanHtml = `
+            <button class="hud-btn" id="hud-btn-crafting" style="background:#2f855a; color:white; border-color:#2f855a; font-weight:500;" title="Daily artisan task completed! Click to view details.">🛠️ Completed</button>
+        `;
     }
 
     hud.innerHTML = `
         <div class="hud-resources">
-            <div class="resource-item" title="Straw (Common)">🌾 <span>${state.resources.straw}</span></div>
-            <div class="resource-item" title="Wood (Common)">🪵 <span>${state.resources.wood}</span></div>
-            <div class="resource-item" title="Stone (Rare)">🪨 <span>${state.resources.stone}</span></div>
-            <div class="resource-item" title="Gold (Epic)"><span class="gold-emoji">🪙</span> <span>${state.resources.gold}</span></div>
+            <div class="resource-item" title="${debtHint('straw')}">🌾 <span>${state.resources.straw}</span></div>
+            <div class="resource-item" title="${debtHint('wood')}">🪵 <span>${state.resources.wood}</span></div>
+            <div class="resource-item" title="${debtHint('stone')}">🪨 <span>${state.resources.stone}</span></div>
+            <div class="resource-item" title="${debtHint('gold')}"><span class="gold-emoji">🪙</span> <span>${state.resources.gold}</span></div>
             <div class="population-container">
                 <div class="resource-item" title="Total Population">👥 <span>${pop}</span></div>
-                <div class="milestone-forecast">Next Milestone Reward (at Pop ${nextMilestonePop}): 5x Resources</div>
+                <div class="milestone-forecast">Next Milestone Reward (at Pop ${nextMilestonePop}): ${5 + Math.floor((nextMilestonePop - 100) / 100)}x Resources</div>
             </div>
         </div>
         <div class="hud-center">
@@ -399,24 +426,59 @@ function renderApp() {
             <div class="progress-container">
                 <div class="progress-bar" style="width: ${progress}%"></div>
             </div>
-            <span title="Consecutive learning streak">🔥 <b>${state.streak}</b>d${state.streak_milestone > 0 ? ` <b>${state.streak_milestone}</b> Ankis` : ''}</span>
+            <span class="streak-display-btn" id="streak-hud-display" title="Click to view all streak tiers">
+                <span class="streak-flame dimmed">🔥</span> <b>0 Ankis</b>
+            </span>
         </div>
         ${artisanHtml}
         <div class="hud-actions">
+            <button class="hud-btn" id="hud-btn-difficulty" title="Change difficulty">${(state.difficulty || "Choose pace").replace(/^./, c => c.toUpperCase())}</button>
+            <button class="hud-btn" id="hud-btn-forest">${forestVisible ? "Village" : "❄ Winter Forest"}</button>
             <button class="hud-btn" id="hud-btn-tavern" title="Trade resources">🍻 Tavern</button>
             <button class="hud-btn" id="hud-btn-hide" title="Hide City Dashboard (Ctrl+Alt+C)">➖ Hide</button>
         </div>
     `;
+    
+    // Dynamic streak rendering
+    const streakDetails = state.streak_details || { streak_50: 0, streak_100: 0, streak_200: 0, streak_500: 0, today_reviews: 0 };
+    const todayReviews = streakDetails.today_reviews || 0;
+    let flameClass = 'streak-flame dimmed';
+    let streakText = `${todayReviews} Ankis`;
+    if (todayReviews >= 500 && streakDetails.streak_500 >= 2) {
+        flameClass = 'streak-flame active';
+        streakText = `${streakDetails.streak_500}d 500 Ankis`;
+    } else if (todayReviews >= 200 && streakDetails.streak_200 >= 2) {
+        flameClass = 'streak-flame active';
+        streakText = `${streakDetails.streak_200}d 200 Ankis`;
+    } else if (todayReviews >= 100 && streakDetails.streak_100 >= 2) {
+        flameClass = 'streak-flame active';
+        streakText = `${streakDetails.streak_100}d 100 Ankis`;
+    } else if (todayReviews >= 50 && streakDetails.streak_50 >= 2) {
+        flameClass = 'streak-flame active';
+        streakText = `${streakDetails.streak_50}d 50 Ankis`;
+    }
+    
+    const streakHUD = hud.querySelector('#streak-hud-display');
+    if (streakHUD) {
+        streakHUD.innerHTML = `<span class="${flameClass}">🔥</span> <b>${streakText}</b>`;
+    }
+
     app.appendChild(hud);
 
     // Programmatically bind events for HUD buttons (fixes CSP issues)
+    hud.querySelector('#hud-btn-difficulty').onclick=()=>openDifficultyDialog(!state.difficulty);
+    hud.querySelector('#hud-btn-forest').onclick=toggleForest;
     hud.querySelector('#hud-btn-tavern').addEventListener('click', openTavernModal);
     hud.querySelector('#hud-btn-hide').addEventListener('click', () => {
         triggerAction("hide_dashboard");
     });
     const craftingBtn = hud.querySelector('#hud-btn-crafting');
     if (craftingBtn) {
-        craftingBtn.addEventListener('click', openArtisanDrawModal);
+        craftingBtn.addEventListener('click', openArtisanActivityModal);
+    }
+    const streakDisplayBtn = hud.querySelector('#streak-hud-display');
+    if (streakDisplayBtn) {
+        streakDisplayBtn.addEventListener('click', openStreakOverviewModal);
     }
 
     // Create Viewport
@@ -433,10 +495,18 @@ function renderApp() {
         const b = document.createElement('img');
         b.className = `building-sprite type-${cell.id} level-${cell.tier}`;
         if (cell.id === 'HOUSE' && cell.tier === 4 && cell.skin && cell.skin !== 'default') {
-            b.src = `images/skins/${cell.skin}.png`;
+            b.src = cell.skin === "BirthdaySkin" ? "images/skins/BirthdaySkin-transparent.png" : `images/skins/${cell.skin}.png`;
         } else {
             b.src = `images/${cell.id}_lvl${cell.tier}.png`;
         }
+        const metrics=(window.BUILDING_METRICS || {})[`${cell.id}_lvl${cell.tier}`] || {aspect: .6, visible:1, bottom:0};
+        const levelHeights=[0,.36,.48,.59,.72,.78];
+        const target=(levelHeights[cell.tier] || .72)+(cell.id==='TOWNHALL'?.07:0);
+        slot.style.setProperty('--target-height',target);
+        slot.style.setProperty('--sprite-aspect',metrics.aspect);
+        slot.style.setProperty('--visible-fraction',metrics.visible);
+        slot.style.setProperty('--bottom-padding',metrics.bottom);
+        if(cell.skin && cell.skin!=='default')slot.style.setProperty('--sprite-aspect',.65);
         b.alt = `${cell.id} Level ${cell.tier}`;
         slot.appendChild(b);
         
@@ -463,10 +533,6 @@ function renderApp() {
             if (e.target.closest('.building-popover')) {
                 return;
             }
-            if (index === 0 && state.artisan_options && state.artisan_options.length > 0) {
-                openArtisanDrawModal();
-                return;
-            }
             togglePopover(slot);
         });
         
@@ -481,57 +547,56 @@ function renderApp() {
     app.prepend(resizeHandle);
     setupResizeHandler(resizeHandle);
     
-    // Automatically scroll to the Townhall in the middle
-    setTimeout(() => {
-        viewport.scrollLeft = (viewport.scrollWidth - viewport.clientWidth) / 2;
-    }, 50);
+    if(forestVisible)renderForest();
+    else {
+        observeSceneSize(viewport);
+        requestAnimationFrame(()=>{viewport.scrollLeft=cityScroll===null?(viewport.scrollWidth-viewport.clientWidth)/2:cityScroll;});
+    }
+    if(!state.difficulty && !document.querySelector('.difficulty-dialog')) {
+        openDifficultyDialog(true);
+        return;
+    }
 
     // Check for pending milestones and display them
     if (state.pending_milestones && state.pending_milestones.length > 0) {
         if (!document.querySelector('.modal-overlay.active')) {
             showMilestoneModal(state.pending_milestones[0]);
         }
-    } else if (state.pending_streak_reward) {
-        if (!document.querySelector('.modal-overlay.active')) {
-            showStreakRewardModal(state.pending_streak_reward);
-        }
     }
 }
 
-// Drag-to-resize widget logic
-let isResizing = false;
-let startY = 0;
-let startHeight = 0;
-let currentHeight = 0;
-
-function setupResizeHandler(handle) {
-    handle.addEventListener('mousedown', (e) => {
-        isResizing = true;
-        startY = e.clientY;
-        startHeight = window.innerHeight;
-        currentHeight = startHeight;
-        document.addEventListener('mousemove', handleMouseMove);
-        document.addEventListener('mouseup', handleMouseUp);
-        e.preventDefault();
+// A single animation-frame update, stable screen coordinates, one persisted final size.
+let isResizing=false, startY=0, startHeight=0, currentHeight=0, resizeFrame=0;
+let resizeHandleNode=null, sceneObserver=null;
+function observeSceneSize(viewport){
+    sceneObserver?.disconnect();
+    const update=()=>viewport.style.setProperty('--scene-height',viewport.clientHeight+'px');
+    update();
+    if(typeof ResizeObserver!=='undefined'){sceneObserver=new ResizeObserver(update);sceneObserver.observe(viewport);}
+}
+function setupResizeHandler(handle){
+    handle.addEventListener('pointerdown', e=>{
+        if(e.button!==0)return;
+        isResizing=true;startY=e.screenY;startHeight=window.innerHeight;currentHeight=startHeight;
+        resizeHandleNode=handle;handle.setPointerCapture(e.pointerId);
+        document.body.classList.add('resizing');e.preventDefault();
     });
+    handle.addEventListener('pointermove',handleMouseMove);
+    handle.addEventListener('pointerup',handleMouseUp);
+    handle.addEventListener('pointercancel',handleMouseUp);
+    handle.addEventListener('lostpointercapture',handleMouseUp);
 }
-
-function handleMouseMove(e) {
-    if (!isResizing) return;
-    const dy = e.clientY - startY;
-    currentHeight = Math.max(150, Math.min(800, startHeight - dy)); // Dragging down makes it smaller
-    triggerAction("resize", { height: currentHeight });
+function handleMouseMove(e){
+    if(!isResizing)return;
+    currentHeight=Math.round(Math.max(150,Math.min(800,startHeight-(e.screenY-startY))));
+    if(!resizeFrame)resizeFrame=requestAnimationFrame(()=>{resizeFrame=0;triggerAction('resize',{height:currentHeight});});
 }
-
-function handleMouseUp(e) {
-    if (isResizing) {
-        isResizing = false;
-        document.removeEventListener('mousemove', handleMouseMove);
-        document.removeEventListener('mouseup', handleMouseUp);
-        triggerAction("resize_end", { height: currentHeight });
-    }
+function handleMouseUp(){
+    if(!isResizing)return;isResizing=false;
+    if(resizeFrame)cancelAnimationFrame(resizeFrame);resizeFrame=0;
+    document.body.classList.remove('resizing');triggerAction('resize_end',{height:currentHeight});
 }
-
+window.addEventListener('blur',handleMouseUp);
 
 // Create inline sky popover
 function createInlinePopover(index, cell) {
@@ -561,7 +626,7 @@ function createInlinePopover(index, cell) {
             <div style="font-weight:bold; font-size:11px; margin-bottom: 4px; border-bottom: 1px solid rgba(0,0,0,0.08); padding-bottom: 2px;">👥 Artisan Mastery:</div>
             <div style="display:flex; flex-direction:column; gap:2px; font-size:10px; text-align:left; width:100%; margin-bottom: 6px;">
                 <div>🛠️ Builder: Lvl <b>${levels.builder}</b></div>
-                <div>🪙 Merchant: Lvl <b>${levels.merchant}</b></div>
+                <div><span class="gold-emoji">🪙</span> Merchant: Lvl <b>${levels.merchant}</b></div>
                 <div>🏷️ Haggler: Lvl <b>${levels.haggler}</b></div>
                 <div>🧪 Alchemist: Lvl <b>${levels.alchemist}</b></div>
             </div>
@@ -579,7 +644,7 @@ function createInlinePopover(index, cell) {
     let descHtml = `<div style="opacity: 0.85;"><b>Current:</b> ${currentEff}</div>`;
     
     if (cell.tier < maxTier) {
-        const nextEff = meta.effects[cell.tier + 1];
+        const nextEff = (meta.upgrade_effects && meta.upgrade_effects[cell.tier + 1]) || meta.effects[cell.tier + 1];
         descHtml += `<div style="margin-top: 4px; color: #3182ce; font-weight: 500;"><b>Next Level:</b> ${nextEff}</div>`;
     }
     
@@ -600,7 +665,8 @@ function createInlinePopover(index, cell) {
     if (cell.tier < maxTier) {
         const nextTier = cell.tier + 1;
         const cost_key = `${cell.id}_lvl${nextTier}`;
-        const cost = costs[cost_key] || {};
+        const quote=state.building_quotes?.[index];
+        const cost = quote?.base || costs[cost_key] || {};
         
         // Next Level Preview Thumbnail
         const previewImg = document.createElement('img');
@@ -618,16 +684,15 @@ function createInlinePopover(index, cell) {
         let canUpgrade = true;
         const emojiMap = { straw: '🌾', wood: '🪵', stone: '🪨', gold: '<span class="gold-emoji">🪙</span>' };
         
-        const discountInfo = state.haggler_discount;
-        const hasDiscount = discountInfo && discountInfo.building_id === cell.id;
-        const discountPct = hasDiscount ? discountInfo.discount_percent : 0;
-        
+        const finalCost=quote?.final || cost;
+        const hasDiscount=Object.keys(cost).some(res=>finalCost[res]!==cost[res]);
+
         const costItems = Object.entries(cost);
         if (costItems.length === 0) {
             costContainer.innerHTML = '<span class="popover-cost-badge">Free</span>';
         } else {
             costItems.forEach(([res, amt]) => {
-                const finalAmt = hasDiscount && amt > 0 ? Math.max(1, Math.round(amt * (1 - discountPct / 100))) : amt;
+                const finalAmt=finalCost[res] ?? amt;
                 const has = state.resources[res] || 0;
                 const isInsufficient = has < finalAmt;
                 if (isInsufficient) canUpgrade = false;
@@ -635,7 +700,7 @@ function createInlinePopover(index, cell) {
                 const badge = document.createElement('span');
                 badge.className = `popover-cost-badge ${isInsufficient ? 'insufficient' : ''}`;
                 
-                if (hasDiscount && amt > 0) {
+                if (hasDiscount && amt > 0 && finalAmt !== amt) {
                     badge.innerHTML = `
                         ${emojiMap[res]} 
                         <span class="struck-cost">${amt}</span> 
@@ -696,6 +761,10 @@ function createInlinePopover(index, cell) {
                 { id: 'Skin4', name: 'Mansion', cost: {"straw": 24, "wood": 12, "stone": 6, "gold": 7} }
             ];
             
+            if (state.has_birthday_skin) {
+                skins.push({ id: 'BirthdaySkin', name: 'Birthday Special 🎉', cost: {} });
+            }
+            
             const unlockedSkins = state.unlocked_skins || ['default'];
             const activeSkin = cell.skin || 'default';
             
@@ -729,7 +798,7 @@ function createInlinePopover(index, cell) {
                 if (s.id === 'default') {
                     preview.src = 'images/HOUSE_lvl4.png';
                 } else {
-                    preview.src = `images/skins/${s.id}.png`;
+                    preview.src = s.id === "BirthdaySkin" ? "images/skins/BirthdaySkin-transparent.png" : `images/skins/${s.id}.png`;
                 }
                 skinLeft.appendChild(preview);
 
@@ -927,6 +996,74 @@ function openTavernModal() {
         });
         overlay.querySelector('.modal-body').appendChild(tradeBox);
     }
+    
+    // Promo/Unlock Code Section (always visible at the bottom of Tavern modal)
+    const codeSection = document.createElement('div');
+    codeSection.style.marginTop = '16px';
+    codeSection.style.paddingTop = '12px';
+    codeSection.style.borderTop = '1px solid rgba(0,0,0,0.1)';
+    if (document.body.classList.contains('nightMode')) {
+        codeSection.style.borderTop = '1px solid rgba(255,255,255,0.1)';
+    }
+    codeSection.style.display = 'flex';
+    codeSection.style.flexDirection = 'column';
+    codeSection.style.alignItems = 'center';
+    codeSection.style.gap = '8px';
+
+    const codeTitle = document.createElement('div');
+    codeTitle.style.fontSize = '11px';
+    codeTitle.style.fontWeight = 'bold';
+    codeTitle.style.opacity = '0.8';
+    codeTitle.innerText = "🔑 Redeem Secret Code";
+    codeSection.appendChild(codeTitle);
+
+    const codeInputRow = document.createElement('div');
+    codeInputRow.style.display = 'flex';
+    codeInputRow.style.gap = '6px';
+    codeInputRow.style.width = '100%';
+    codeInputRow.style.justifyContent = 'center';
+
+    const codeInput = document.createElement('input');
+    codeInput.type = 'text';
+    codeInput.placeholder = 'Enter code...';
+    codeInput.style.padding = '4px 8px';
+    codeInput.style.fontSize = '11px';
+    codeInput.style.border = '1px solid rgba(0,0,0,0.15)';
+    codeInput.style.borderRadius = '4px';
+    codeInput.style.width = '140px';
+    codeInput.style.outline = 'none';
+    if (document.body.classList.contains('nightMode')) {
+        codeInput.style.background = '#2d3748';
+        codeInput.style.color = '#fff';
+        codeInput.style.border = '1px solid rgba(255,255,255,0.2)';
+    }
+
+    const unlockBtn = document.createElement('button');
+    unlockBtn.className = 'trade-btn';
+    unlockBtn.style.padding = '4px 10px';
+    unlockBtn.style.fontSize = '11px';
+    unlockBtn.innerText = 'Unlock';
+
+    unlockBtn.addEventListener('click', () => {
+        const val = codeInput.value.trim();
+        if (val) {
+            triggerAction("unlock_birthday_skin", { code: val });
+            closeOverlay();
+        }
+    });
+
+    codeInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            unlockBtn.click();
+        }
+    });
+
+    codeInputRow.appendChild(codeInput);
+    codeInputRow.appendChild(unlockBtn);
+    codeSection.appendChild(codeInputRow);
+
+    overlay.querySelector('.modal-body').appendChild(codeSection);
+    
     activateOverlay(overlay);
 }
 
@@ -956,6 +1093,25 @@ function createOverlay() {
     `;
     
     overlay.querySelector('#modal-close-btn').addEventListener('click', closeOverlay);
+    
+    // Backdrop / outside click listener
+    overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) {
+            const popoverBtns = overlay.querySelectorAll('.popover-btn');
+            let claimBtn = null;
+            popoverBtns.forEach(btn => {
+                if (!btn.classList.contains('choose-artisan-btn')) {
+                    claimBtn = btn;
+                }
+            });
+            if (claimBtn) {
+                claimBtn.click();
+            } else {
+                closeOverlay();
+            }
+        }
+    });
+    
     document.body.appendChild(overlay);
     return overlay;
 }
@@ -1154,19 +1310,56 @@ function showStreakRewardModal(reward) {
     activateOverlay(overlay);
 }
 
+function openStreakOverviewModal() {
+    const streakDetails = state.streak_details || { streak_50: 0, streak_100: 0, streak_200: 0, streak_500: 0, today_reviews: 0 };
+    const overlay = createOverlay();
+    overlay.querySelector('.modal-title').innerText = "🔥 Streak Overview";
+    
+    const modalBody = overlay.querySelector('.modal-body');
+    modalBody.innerHTML = '';
+    
+    const content = document.createElement('div');
+    content.style.textAlign = 'center';
+    content.style.padding = '8px 0';
+    
+    const subtitle = document.createElement('div');
+    subtitle.style.fontSize = '13px';
+    subtitle.style.marginBottom = '20px';
+    subtitle.style.lineHeight = '1.5';
+    subtitle.innerHTML = `
+        <div style="font-size:15px; font-weight:bold; margin-bottom:12px;">Your streak milestones:</div>
+        <div style="display:flex; flex-direction:column; gap:8px; text-align:left; width:fit-content; margin:0 auto; font-size:14px;">
+            <div>🔥 <b>50 Ankis:</b> ${streakDetails.streak_50}d</div>
+            <div>🔥 <b>100 Ankis:</b> ${streakDetails.streak_100}d</div>
+            <div>🔥 <b>200 Ankis:</b> ${streakDetails.streak_200}d</div>
+            <div>🔥 <b>500 Ankis:</b> ${streakDetails.streak_500}d</div>
+        </div>
+    `;
+    content.appendChild(subtitle);
+    
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'popover-btn';
+    closeBtn.innerText = "Close";
+    closeBtn.addEventListener('click', closeOverlay);
+    content.appendChild(closeBtn);
+    
+    modalBody.appendChild(content);
+    activateOverlay(overlay);
+}
+
 function getArtisanAbilities(id, lvl) {
     if (id === 'builder') {
         return lvl === 2 
-            ? "After 100 reviews, grants a random House +5 permanent population."
-            : "After 100 reviews, grants a random House +2 permanent population.";
+            ? "After 100 reviews, permanently improves a random House (+5 population) or production building, such as a Sawmill (+2 percentage points of double-drop chance)."
+            : "After 100 reviews, permanently improves a random House (+2 population) or production building, such as a Sawmill (+1 percentage point of double-drop chance).";
     } else if (id === 'merchant') {
         return lvl === 2
             ? "After 100 and 200 reviews, awards 2 random resource drops."
             : "After 100 and 200 reviews, awards 1 random resource drop.";
     } else if (id === 'haggler') {
         return lvl === 2
-            ? "After 100 reviews, secures a 15% upgrade discount on a random building type."
-            : "After 100 reviews, secures a 10% upgrade discount on a random building type.";
+            ? "After 100 reviews, secures a 15% upgrade discount on one eligible building upgrade. Maximum-level buildings are excluded."
+            : "After 100 reviews, secures a 10% upgrade discount on one eligible building upgrade. Maximum-level buildings are excluded.";
     } else if (id === 'alchemist') {
         return lvl === 2
             ? "After 100 reviews, transmutes 1x Straw ➔ 1x Gold."
@@ -1175,14 +1368,12 @@ function getArtisanAbilities(id, lvl) {
     return "";
 }
 
-function openArtisanDrawModal() {
-    if (!state.artisan_options || state.artisan_options.length === 0) return;
-    
+function openArtisanActivityModal() {
     const overlay = createOverlay();
-    overlay.querySelector('.modal-title').innerText = "🧙 Draw Daily Artisan";
+    overlay.querySelector('.modal-title').innerText = "🧙 Artisan Activity Panel";
     
     const modal = overlay.querySelector('.modal');
-    modal.style.width = state.artisan_options.length === 4 ? '680px' : '520px';
+    modal.style.width = '680px';
     modal.style.maxWidth = '95%';
     
     const modalBody = overlay.querySelector('.modal-body');
@@ -1191,7 +1382,16 @@ function openArtisanDrawModal() {
     const container = document.createElement('div');
     container.className = 'artisan-draw-container';
     
-    state.artisan_options.forEach(artId => {
+    const artisans = ["builder", "merchant", "haggler", "alchemist"];
+    
+    let currentUiState = 3;
+    if (state.active_artisan) {
+        currentUiState = 2;
+    } else if (state.artisan_options && state.artisan_options.length > 0) {
+        currentUiState = 1;
+    }
+    
+    artisans.forEach(artId => {
         const card = document.createElement('div');
         card.className = 'artisan-card';
         
@@ -1199,20 +1399,72 @@ function openArtisanDrawModal() {
         const artName = artId.charAt(0).toUpperCase() + artId.slice(1);
         const ability = getArtisanAbilities(artId, lvl);
         
+        let statusLabel = '';
+        let buttonText = 'Choose';
+        let buttonDisabled = false;
+        
+        if (currentUiState === 1) {
+            const isChosenYesterday = state.last_chosen_artisan === artId;
+            if (isChosenYesterday) {
+                card.style.opacity = '0.65';
+                card.style.filter = 'grayscale(50%)';
+                statusLabel = '<div style="font-size: 10px; color: #e53e3e; font-weight: bold; margin-top: 4px;">Chosen Yesterday</div>';
+                buttonText = 'Unavailable';
+                buttonDisabled = true;
+            } else {
+                buttonText = 'Choose';
+                buttonDisabled = false;
+            }
+        } else if (currentUiState === 2) {
+            const isActive = state.active_artisan === artId;
+            if (isActive) {
+                card.style.border = '2px solid #3182ce';
+                card.style.boxShadow = '0 0 10px rgba(49, 130, 206, 0.4)';
+                statusLabel = '<div style="font-size: 10px; color: #3182ce; font-weight: bold; margin-top: 4px;">Active</div>';
+                buttonText = 'Active';
+                buttonDisabled = true;
+            } else {
+                card.style.opacity = '0.4';
+                card.style.filter = 'grayscale(80%)';
+                statusLabel = '<div style="font-size: 10px; color: #718096; font-weight: bold; margin-top: 4px;">Locked</div>';
+                buttonText = 'Locked';
+                buttonDisabled = true;
+            }
+        } else if (currentUiState === 3) {
+            const isCompletedToday = state.last_chosen_artisan === artId;
+            if (isCompletedToday) {
+                card.style.border = '2px solid #38a169';
+                card.style.boxShadow = '0 0 10px rgba(56, 161, 105, 0.4)';
+                statusLabel = '<div style="font-size: 10px; color: #38a169; font-weight: bold; margin-top: 4px;">Completed / Worked Today</div>';
+                buttonText = 'Completed';
+                buttonDisabled = true;
+            } else {
+                buttonText = 'Unavailable';
+                buttonDisabled = true;
+            }
+        }
+        
         card.innerHTML = `
             <div class="artisan-card-badge">Lvl ${lvl}</div>
             <img src="images/characters/${artId}.png" class="artisan-card-img">
             <div class="artisan-card-name">${artName}</div>
             <div class="artisan-card-desc">${ability}</div>
+            ${statusLabel}
         `;
         
         const chooseBtn = document.createElement('button');
         chooseBtn.className = 'popover-btn choose-artisan-btn';
-        chooseBtn.innerText = 'Choose';
-        chooseBtn.addEventListener('click', () => {
-            triggerAction('select_artisan', { artisan_id: artId });
-            closeOverlay();
-        });
+        chooseBtn.innerText = buttonText;
+        if (buttonDisabled) {
+            chooseBtn.disabled = true;
+            chooseBtn.style.background = '#a0aec0';
+            chooseBtn.style.cursor = 'not-allowed';
+        } else {
+            chooseBtn.addEventListener('click', () => {
+                triggerAction('select_artisan', { artisan_id: artId });
+                closeOverlay();
+            });
+        }
         card.appendChild(chooseBtn);
         container.appendChild(card);
     });
